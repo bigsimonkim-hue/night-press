@@ -1,236 +1,30 @@
-<meta name="robots" content="noindex,nofollow"><!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><title>v05-breakdown.md</title><style>body{font:15px -apple-system,system-ui,sans-serif;margin:16px;max-width:900px}pre{white-space:pre-wrap;word-break:break-word;font:14px/1.6 -apple-system,system-ui,sans-serif}</style><p><a href='../index.html'>← 게시판</a></p><pre># 시퀀스 v0.5 구현 breakdown: OEM 서버·eIM 연동·HSM 몫 (#37)
+<meta name="robots" content="noindex,nofollow"><!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><title>mo-sms-summary.md</title><style>body{font:15px -apple-system,system-ui,sans-serif;margin:16px;max-width:900px}pre{white-space:pre-wrap;word-break:break-word;font:14px/1.6 -apple-system,system-ui,sans-serif}</style><p><a href='../index.html'>← 게시판</a></p><pre># 통신사 교체 뒤 첫 프로비저닝 MO SMS 숏코드 문제 — 종합 (#72) · 고구민(팀장) 2027-01-01
 
-- 작성: 박서준 / 2026-12-27 / v0.1
-- 기준: 시퀀스 v0.5(#28, work/gogumin/seq_swap.py), WBS(work/gogumin/wbs_report.py), #22·#27·#30·#31·#33, context.md(12/26), plans/park-seojun.md
-- 스펙 근거: SGP.32 v1.3 원문(work/spec/sgp32v13.docx). 아래 조항은 원문에서 직접 찾아 확인했다.
-  - IPA 트리거 방식은 표준 밖이다(2.10.1 NOTE2: &quot;How the eIM triggers the IPA is out of scope&quot;). 그래서 MQTT 깨우기는 OEM이 직접 설계한다.
-  - ESipa 바인딩은 HTTP(6.1), CoAP(6.2), ASN.1(6.3), JSON(6.4) 네 가지다. MQTT는 Annex B.2에 매핑이 있다.
-  - rollbackFlag는 enable PSMO 안에 넣고, IPA가 ES10b.ProfileRollback으로 롤백한다(2.11.1.1.3). 롤백할 수 없으면 rollbackNotAvailable(20)이 난다(2.11.2.1, 3.4.1).
-  - listEim은 eCO로 보내는 요청이다(2.10.1).
-- 범위: 다운로드 본체(GetEimPackage, ES9+, BPP)는 eIM(L2) 안에서 처리한다. 내 몫은 OEM 서버, OEM↔eIM API, HSM·감사, 그리고 차량 신호 수신이다. 차량 IPAd 구현은 이재원, eUICC 동작은 한도현·정유나 몫이다.
+원문: work/{lee-jaewon,baek-seungwoo,park-seojun,han-dohyun,jung-yuna,choi-minseok}/mo-sms-shortcode.md
 
-## 0. 결론
+## 결론 (6명 전원 동의)
+- 대표님 우려 맞음: 숏코드는 발급 통신사·국가 안에서만 라우팅 → 단말 고정값이면 교체 뒤 MO SMS 실패. 숏코드 의존 자체가 통신사 lock-in(최민석(사업)).
+- 주 경로 H3: 새 망 데이터 접속 뒤 IP로 프로비저닝 요청. CCU가 conn-report(reason=ICCID_CHANGED)와 한 메시지로 `POST /v1/provisioning/requests`(박서준(서버)·백승우(CCU)).
+- H1은 필수 동반: 통신사가 바뀌면 APN도 바뀌어 H3도 못 붙음. 서버가 다운로드 뒤·enable 전(P3)에 옛 망으로 carrier-config(APN + 보조 SMS 번호)를 서명·버전과 함께 푸시, CCU ACK 뒤에 enable B. CCU는 현재 IMSI의 MCC-MNC로 설정 선택(롤백돼도 자동으로 맞음)(박서준·백승우·한도현).
+- H5는 eIM 정책으로: 칩 롤백은 &#x27;망 연결 실패&#x27;만 잡음(SGP.32 L1180, L2189-2203). &#x27;연결은 됐는데 프로비저닝 실패&#x27;는 서버가 판정 — 새 상태 SERVICE_PROVISIONED를 옛 프로파일 삭제(P6)의 사전조건으로, T_prov 안에 실패하면 서버가 enable A로 복귀(한도현(eUICC)·박서준(서버)).
+- SMS 보조가 필요하면 숏코드 대신 OEM 명의 E.164 롱넘버(H2). H1 숏코드 매핑은 이미 출고된 차량 과도기용(최민석·정유나).
+- H4(숏코드를 프로파일 EF_SMSP에): 비권장. SMSC는 프로파일 교체 시 REFRESH로 같이 바뀌어 문제없음. 목적지 숏코드 칸은 모뎀이 자동으로 안 쓰고, 통신사만 OTA로 바꿀 수 있어 OEM 주도 원칙과 충돌(한도현·이재원).
 
-1. 시퀀스 v0.5 메시지 31개 중 18개가 내 몫이다. 이를 WBS 1.1~1.8, 2.2·2.3·2.5·2.6, 6.2·6.3 아래 하위 작업 52개로 나눴다(§2).
-2. 공수는 내 설계·명세·시험 리드가 2027년 약 96 PD이고, 사내 서버 개발이 약 30 PW다(추정). 1~3월에는 중남미에 전담하므로 이 기간 유럽 몫은 1.1 명세와 2.2 RFP 부록 약 9.5 PD뿐이다.
-3. 크리티컬 패스는 2.2 RFP(3/15) → 2.3 L2 지명(7/15) → 2.5 eIM 시험 환경(8월) → 1.6 B-sample 연동 → 1.7 P2 E2E(10/15)다. 7/15 이후 여유가 0이다.
-4. 반대 의견이 두 건 있다. (a) WBS 1.7 종료가 10/29인데 P2 게이트는 10/15다. E2E는 10/12에 끝내도록 당긴다. (b) 2.5(8/1 시작)가 2.4 L2 계약(8/31)보다 먼저 시작하고, 6.2(8/1)도 5.3 B 계약(9/30)보다 먼저 시작한다. 그래서 RFP에 &#x27;지명 후 2주 안에 시험 환경 제공&#x27; 조항을 넣고, 시험 단계는 시험 SM-DP+와 통신사 모의 서버로 진행해야 한다.
-5. 비용 절감 핵심: 실제 RSP는 2030-01부터다(#31). 그래서 2027년에는 P2·EOL에 꼭 필요한 기능만 만들고, 대량 fleet 기능은 2029년 상반기에 만든다. 중남미 SGP.02 서버와 북향 API를 공유해 개발 약 10 PW를 아낀다(§5).
+## 통신사 조건 (정유나(eSIM) CL-P7 한 문장, 최민석(사업) A9.8·B-SMS-1~5)
+SMSC 공개·EF_SMSP 기입, profileOwner(mccMnc) 필수 기입, OEM 롱넘버 MO SMS 차단 금지(로밍 포함), 숏코드는 요청 시 제공·변경 사전 통지, 롤백 창·run-off 중 라우팅 유지, OEM 백엔드 IP 접속 보장, SMS를 개통 조건으로 요구 금지, 추가 수수료 없음. → L1 RFP 3.1, Vodafone 부속서(A5/A9.8), DT RFI Q4 공통.
 
-## 1. 시퀀스 메시지와 서버 기능 매핑
+## 리스크
+- 현행 MO SMS를 누가 만들고 숏코드·APN을 어디 저장하는지 미확인(CCU 상수면 통신사마다 FOTA 필요) → 전자센터 질문 EC-S1~S6(백승우).
+- 서버가 SMS 발신번호로 MSISDN을 알아내고 있으면 H3 전환 시 통신사 ICCID→MSISDN API 필요.
+- 중남미 P2(3/26): 현행 Cubic 숏코드가 SW 고정값이면 Cubic 이후 교체 때 같은 에러 → P2 범위에 &#x27;숏코드·APN 설정값화&#x27; 필요 여부 확인(임도훈).
+- B 망 APN·방화벽으로 IP 경로 차단 가능 → B 계약에 백엔드 접속 조건.
+- 롱넘버 A2P 규제(미국 10DLC 등)·국가별 숏코드 규칙 미확인(문정호).
 
-표기: 담당 = 내 몫(●) 또는 협업(○). API 이름은 1.1 명세(v0.1, 1/12 착수)의 가안이다.
+## 모비스 DCU 요구 후보
+DCU-SMS-01~04(이재원): REFRESH 뒤 EF_SMSP SMSC 재독, ICCID/IMSI 변경 이벤트를 CCU로(profileChangeEvent·connInfo 필수).
 
-| 단계 | v0.5 메시지 | 내 몫 | 서버 기능 | OEM API / 인터페이스 (가안) | WBS |
-|---|---|---|---|---|---|
-| P0 | 출고 시 첫 eIM 등록(OEM 통제 eIM과 OEM eIM 동시 등록), HSM 서명키 | ● | eIM 레지스트리(eimId·FQDN·키 ID·ESipa 바인딩), EOL에서 EID·eUICCInfo2 수집, EID↔VIN 내부 보관 | `POST /v1/eol/euicc-registrations`(생산 MES → OEM), `GET /v1/eims` | 2.6, 1.5, 8.5 |
-| P0 | Vodafone A = 부트스트랩, Fallback 속성 | ○ | 차량별 프로파일 원장(ICCID_A, fallback 여부, PPR 없음 확인) | 원장 내부 모델 | 1.3, 7.3(정유나) |
-| P0 | ES2+ DownloadOrder/ConfirmOrder (B ↔ SM-DP+) | ○ | 주문 요청 전달: OEM이 대상 EID 목록과 일정을 통신사 B에 보낸다 | 통신사 어댑터 `POST /carrier/{b}/orders`(남향, 통신사별 구현) | 1.2, 6.2 |
-| P0 | Activation Code 전달 (B → OEM, 표준 밖, 계약 필수) | ● | AC 수령 엔드포인트, AC 암호화 저장, EID↔ICCID_B↔AC 매핑, 만료 관리 | `POST /v1/carriers/{carrierId}/activation-codes`(북향, mTLS, 일괄) | 1.2, 6.2 |
-| P1 | 캠페인·대상 판정 | ● | 3단 판정(계약 DB → 차량 보고·listProfileInfo → 실행 직전 조건), 웨이브, 하루 처리량 상한 | `POST /v1/switch-campaigns`, `POST .../waves`, `GET .../targets` | 1.3 |
-| P1 | 교체 명령 OEM → eIM (비표준) | ● | 멱등 접수(Idempotency-Key), 비동기 처리, 롤백 창 락 필드 | eIM이 제공: `POST /v1/eim/swap-requests` (1.1) | 1.1 |
-| P2 | MQTT 깨우기 (out-of-band) | ● | 기존 커넥티드 MQTT 브로커로 &quot;eIM 폴링&quot; 명령, QoS1, TTL, 재시도 백오프, 시동 이벤트 때 재발송. 상대 = **차량 MQTT 주체(HU 또는 CCU, 미확인, #44)**. 성공 판정은 IPAd 도달 ack(end-to-end) | 토픽 `v/{vid}/cmd/eim-poll` (백승우(CCU)와 합의, #44 인수) | 1.3, 1.6 |
-| P2~P3 | GetEimPackage → ES9+ → BPP → LoadBPP → 다운로드 결과 | ○ | eIM 내부 처리. OEM은 진행 webhook을 받고 SLA를 감시한다 | webhook `download.completed / failed` (1.1) | 2.5, 6.3 |
-| P2 | ESipa 엔드포인트 | ● | ESipa FQDN·바인딩: **HTTPS 6.1 필수(eimRetrieveHttps), MQTT B.2 미사용**(v1.3에서 MQTT는 eimProprietary, B.2는 Informative·direct 전제. ipad-sourcing-server.md 1.1), eIM 이중화 요구 | EOL 구성 명세 | 2.6, 2.3 |
-| P4 | 롤백 창 락 ON | ● | 확정 전까지 해당 EID로 어떤 패키지도 만들지 않는다. OEM 쪽 락과 eIM 쪽 락(1.1 필드)을 둘 다 건다. 타임아웃 뒤에는 사람 큐로 보낸다 | `lock.state` 필드, `409 EID_LOCKED` | 1.4 |
-| P4 | enable{ICCID_B, rollbackFlag}, eCall 게이팅 | ● | 서버 게이팅: eCall 중이거나 종료 후 60분 안에는 깨우지 않는다. 주행 중이면 보류한다. 차량 상태가 오래됐으면 보류한다. 최종 판단은 IPA가 한다(이중 방어) | 정책 엔진 내부, 차량 상태 보고 수신 | 1.4 |
-| P4 | eIM 서명 | ● | 운영 eIM 키를 OEM 테넌트 HSM에 둔다. 대량 캠페인과 eCO는 2인 승인 | `POST /v1/approvals` | 1.5 |
-| P5 | ProvideEimPackageResult (새 망 경유) | ○ | eIM이 받은 결과를 OEM에 webhook으로 보낸다. eimTransactionId와 counterValue로 연결한다 | webhook `package.result` | 1.1 |
-| P5 | 새 망 MQTT 확인 | ● | 차량 MQTT 주체(HU 또는 CCU, 미확인, #44)가 B 망으로 접속해 ICCID_B·PLMN을 보고하는지 수신한다 | 토픽 `v/{vid}/evt/conn-report` (백승우(CCU)) | 1.4 |
-| P5 | 확정 판정 → 락 OFF → listProfileInfo | ● | eIM 결과와 새 망 접속 둘 다 시간 T 안에 와야 확정한다. 한쪽만 오면 대기, 재시도 ②, 사람 큐로 나눈다 | `GET /v1/eim/euiccs/{eid}/profiles` (1.1) | 1.4, 1.1 |
-| alt | 롤백·재시도·Fallback | ● | 상태 UNKNOWN 처리, A 망 복귀 보고 수신, 차량 보고와 listProfileInfo로 대사, Fallback 하루 2회 상한 감시 | 상태 머신 | 1.3, 1.4 |
-| P6 | delete{ICCID_A} 별도 명령 | ● | 확정, 락 OFF, 안정화 기간(기본 7일 제안)이 끝난 뒤 별도 명령으로 보낸다. enable과 한 묶음으로 보내지 않는다(rollbackNotAvailable(20) 위험, 한도현 PoC 근거) | `POST /v1/eim/delete-requests` | 1.4, 1.1 |
-| P6 | 삭제 결과 → OEM | ● | webhook을 받고 원장을 갱신한다 | webhook `profile.deleted` | 1.1 |
-| P6 | A 회선 해지 통보 (OEM → Vodafone) | ● | 해지 일괄 통보(API 또는 파일), 이중과금 일수 대사 | 어댑터 `POST /carrier/vodafone/terminations` | 1.2 |
-| P6 후 | B 장애 시 대리점 재프로비저닝 (#30) | ● | 대리점 진단기 경로, 사람 큐, 재부트스트랩 절차 (이재원과 함께) | Runbook, `POST /v1/service-cases` | 1.8 |
-| 상시 | listEim 감사 | ● | 월 1회와 캠페인 직전에 listEim을 돌려 등록 eIM 목록 drift를 경보한다 | 감사 잡 | 1.5 |
-| 상시 | 감사로그·KPI·모니터링 | ● | 단계 전이 시간 p50/p95, 롤백·Fallback률, UNKNOWN 잔량, 이중과금 일수 | 대시보드 | 1.8 |
-
-공통 에러코드(1.1 가안): `400 INVALID_REQUEST`, `401/403 AUTH`, `404 EID_NOT_FOUND`, `409 EID_LOCKED`, `409 DUPLICATE_IDEMPOTENCY_KEY`(본문이 다를 때), `422 POLICY_BLOCKED`(eCall·주행·상태 오래됨), `422 PROFILE_STATE`(eUICC 결과 코드를 매핑, 예: rollbackNotAvailable(20)), `429 RATE_LIMITED`, `5xx/503 EIM_UNAVAILABLE`(재시도 대상). 재시도는 전송 오류와 5xx만 자동으로 하고, 4xx와 정책·상태 오류는 사람 큐로 보낸다. 중남미 상태 머신(12/30)과 같은 규칙이다.
-
-## 2. 작업 분해 (WBS 1.x.y)
-
-공수 단위: PD = 내 작업일(야간 1회 실행 = 약 0.5~1 PD), PW = 사내 서버 개발 인주(추정, 개발 인력 미배정). 날짜는 2027년이다.
-
-### 1.1 OEM↔eIM API 명세 (WBS 1/4~3/12, 내 목표 3/9)
-
-| 번호 | 작업 | 산출물 | 선행·협업 | 기간 | PD |
-|---|---|---|---|---|---|
-| 1.1.1 | 범위·용어·리소스 모델(swap-request, delete-request, euicc, eim, approval). v1.3 ESipa·eIM Package·결과 구조 대조 | eu-oem-eim-api.md v0.1 | 한도현(스펙) | 1/12 | 1 |
-| 1.1.2 | 교체 명령 API: 요청·응답, Idempotency-Key, 비동기 202, 락 필드, eCall 게이팅 플래그 | v0.2 | - | 1/14 | 1 |
-| 1.1.3 | 결과 webhook: eimTransactionId·counterValue 연결, 서명 검증, 재전송, eUICC 결과 코드 → OEM 코드 매핑 | v0.3 | 한도현 | 1/15 | 1 |
-| 1.1.4 | 조회·감사 API(listProfileInfo, listEim)와 HSM 서명·2인 승인 흐름. delete 별도 명령 API | v0.4 | 문정호(데이터 범위) | 1/20 | 1 |
-| 1.1.5 | OpenAPI 분리, RFP 첨부 형식 반영 | v0.9 + openapi.yaml | 윤하은(형식) | 1/21 | 1 |
-| 1.1.6 | v1.0 초안(RFP 작성 2/8 착수에 맞춤) | v1.0 draft | - | 2/5 | 1 |
-| 1.1.7 | 검토 반영(한도현 스펙, 이재원 차량 IF, 문정호 개인정보) | v1.0 rc | 한도현·이재원·문정호 | 2/16~3/5 | 1.5 |
-| 1.1.8 | v1.0 확정 | v1.0 | - | 3/9 | 0.5 |
-| 2.2.1 | L2 RFP 기술 부록: 1.1 첨부, 시험 환경 2주 제공 조항, 대기 기간 과금 양식 | rfp-tech-annex.md | 윤하은·최민석 | 3/10~3/12 | 1.5 |
-
-소계 9.5 PD. 개발 0 PW.
-
-### 1.2 통신사 어댑터 (WBS 4/1~6/30, 내 목표 6/25)
-
-| 번호 | 작업 | 산출물 | 선행·협업 | 기간 | PD |
-|---|---|---|---|---|---|
-| 1.2.1 | 통신사 중립 어댑터 인터페이스(주문 요청·AC 수령·상태·해지·과금). 한 통신사에 묶이지 않는 공통 모델 | carrier-adapter.md v0.1 | 5.1 RFI 회신(2/26) | 4/1~4/16 | 3 |
-| 1.2.2 | AC 수령 엔드포인트: 일괄 처리, mTLS, 암호화 저장, TTL, 중복 처리 | v0.2 | 문정호(AC는 비밀정보) | 4/19~4/30 | 2 |
-| 1.2.3 | Vodafone 해지 통보 인터페이스(API 또는 파일, 계약 양식 대로) | v0.3 | 최민석(7.2 협상) | 5/3~5/14 | 2 |
-| 1.2.4 | 이중과금 대사(해지 통보와 B 개통 사이 일수) | v0.4 | 윤하은 | 5/17~5/28 | 1.5 |
-| 1.2.5 | PoC A단계 서버 스텁(결과 webhook 수신 + 새 망 확인 수신, 통신사 모의 서버) | stub-spec.md | 한도현 PoC(4/1~5/21) | 스펙은 1/2(#33 회신), 구축 3/29~4/9 | 1 |
-| 1.2.6 | 어댑터 명세 v1.0 | v1.0 | - | 6/25 | 1 |
-
-소계 10.5 PD. 개발 4 PW(어댑터 프레임 + 모의 서버, 실제 통신사 구현은 2029년).
-
-### 1.3 교체 캠페인 서비스 (WBS 4/1~7/30, 내 목표 7/27)
-
-| 번호 | 작업 | 산출물 | 선행·협업 | 기간 | PD |
-|---|---|---|---|---|---|
-| 1.3.1 | 중남미 #22 캠페인·판정 API와 차이 분석(재사용 범위 확정) | campaign-delta.md | 9.3 결과(3/2) | 4/5~4/9 | 1 |
-| 1.3.2 | 대상 판정 규칙: 계약 상태, IPAd 버전, eUICC 여유 메모리, B 커버리지·NG eCall 권역, 보고가 최신인지 | rules v0.1 | 정유나·이재원·오세린 | 4/12~4/23 | 2 |
-| 1.3.3 | 웨이브·하루 상한·단계 확대(예: 0.1→1→5→25%)·중단 기준 | v0.2 | 고구민(중단 기준 승인) | 4/26~5/7 | 2 |
-| 1.3.4 | EID 상태 머신(SGP.32판): ORDERED→AC_READY→WAKE_SENT→DOWNLOADED→ENABLE_SENT/LOCKED→CONFIRMED→DELETE_SENT→A_DELETED→A_TERMINATED, 그리고 ROLLED_BACK·FALLBACK·UNKNOWN·MANUAL | state-machine-eu.md | 중남미 상태 머신(12/30) | 5/10~5/21 | 2 |
-| 1.3.5 | MQTT 깨우기 명령: 토픽, QoS, TTL, 백오프, 시동 이벤트 때 재발송 | mqtt-wake.md | 이재원(3.1 IPAd 요구) | 5/24~6/4 | 2 |
-| 1.3.6 | 미접속 꼬리 관리·멱등성 키 `(campaignId, eid, step)` | v0.9 | - | 6/7~6/18 | 1.5 |
-| 1.3.7 | 설계 v1.0·개발 인계 | v1.0 | 개발팀 | 7/27 | 1 |
-
-소계 11.5 PD. 개발 6 PW(중남미 재사용 전제. 재사용하지 않으면 10 PW).
-
-### 1.4 정책 엔진 (WBS 5/3~8/13, 내 목표 8/10)
-
-| 번호 | 작업 | 산출물 | 선행·협업 | 기간 | PD |
-|---|---|---|---|---|---|
-| 1.4.1 | 롤백 창 락: ON/OFF 조건, 타임아웃, OEM 락과 eIM 락 이중 설정, 락 중 요청은 409 | policy-lock.md | 한도현(v1.3 롤백 조건) | 5/3~5/14 | 2 |
-| 1.4.2 | eCall 게이팅(서버 측): eCall 중·종료 후 60분 금지, 주행 중 보류, 상태 신선도 | policy-ecall.md | 이재원·오세린, **문정호 검토 필수**(eCall 규제) | 5/17~5/28 | 2 |
-| 1.4.3 | 확정 판정 **(12/28 갱신, 한도현 #43 22:37 답 반영)**: CONFIRMED = eIM Package Result의 enableResult ok(0) **AND rollbackResult[12] 없음**(sgp32v13 4141~4145·1314행. 롤백되면 같은 eimTransactionId·새 seqNumber로 rollbackResult가 붙어 온다, 2201행). Notification·SM-DP+ 통보로는 확정하지 않는다(2204 NOTE2). 결과 수신 전 그 EID에 다른 패키지 큐잉 금지(EID 락, 3725·4229·4047행). conn-report(새 망 ICCID_B·PLMN·imsRegistered·carrierConfigId)는 CONFIRMED가 아니라 P6 delete A 사전조건 | policy-confirm.md | 이재원(보고 필드)·백승우(eimPollAck·셀룰러 베어러) | 6/1~6/11 | 2 |
-| 1.4.4 | 실패 복구 결정(① 롤백 ② 재시도 ③ Fallback)과 listProfileInfo 대사 | policy-recovery.md | 한도현·정유나 | 6/14~6/25 | 2 |
-| 1.4.5 | delete A 게이팅: 확정, 락 OFF, 안정화 기간(기본 7일), 별도 명령 | policy-delete.md | 문정호·최민석(해지 시점) | 7/6~7/16 | 1.5 |
-| 1.4.6 | 정책 시험 케이스·개발 인계 | policy-tests.md | 개발팀 | 8/2~8/10 | 2 |
-
-소계 11.5 PD. 개발 5 PW.
-
-### 1.5 HSM·2인 승인·listEim 감사 (WBS 7/1~10/15, 내 목표 10/12)
-
-| 번호 | 작업 | 산출물 | 선행·협업 | 기간 | PD |
-|---|---|---|---|---|---|
-| 1.5.1 | 키 구조(OEM eIM 키, OEM 테넌트의 운영 eIM 키, 시험용과 양산용 분리)와 HSM 옵션 비교(사내 PKI HSM 공유, 클라우드 HSM, L2 호스팅). **비용이 생기므로 결재** | hsm-options.md | 정보보안, 윤하은 | 7/1~7/16 | 3 |
-| 1.5.2 | 2인 승인 흐름(eCO addEim/deleteEim/updateEim, 대량 캠페인 승인) | approval-flow.md | 문정호 | 7/19~7/30 | 2 |
-| 1.5.3 | listEim 주기 감사와 drift 경보 | audit-listeim.md | 한도현 | 8/2~8/13 | 1.5 |
-| 1.5.4 | 키 세리머니 절차: B-sample용 시험 키(8/16 전), EOL용 양산 키 | key-ceremony.md | 정보보안 | 시험 키 8/2~8/13, 양산 키 9/1~9/24 | 2 |
-| 1.5.5 | 운영 절차 v1.0 | hsm-ops.md | - | 10/12 | 1 |
-
-소계 9.5 PD. 개발 3 PW.
-
-### 1.6 B-sample 연동 시험 (WBS 8/16~9/17, 내 목표 9/14)
-
-| 번호 | 작업 | 산출물 | 선행·협업 | 기간 | PD |
-|---|---|---|---|---|---|
-| 1.6.1 | 시험 계획·환경(L2 시험 eIM, 스테이징 MQTT, 시험 SM-DP+, 통신사 모의 서버) | bsample-test-plan.md | 2.5, 한도현 | 8/2~8/13 | 2 |
-| 1.6.2 | 정상 경로 P0~P6 | 결과 1 | 이재원(B-sample 8/13) | 8/16~8/27 | 3 |
-| 1.6.3 | 실패 경로(롤백, Fallback, eCall 게이팅, 락, delete 분리) | 결과 2 | 이재원·한도현 | 8/30~9/10 | 3 |
-| 1.6.4 | 보고서 | bsample-report.md | - | 9/14 | 1 |
-
-소계 9 PD. 개발 2 PW(결함 수정).
-
-### 2.x / 6.x eIM·SM-DP+ 연동
-
-| 번호 | 작업 | 산출물 | 선행·협업 | 기간 | PD |
-|---|---|---|---|---|---|
-| 2.3.1 | L2 기술 평가표(1.1 준수, HSM 서명, ESipa 바인딩, 이중화, 출구, 대기 과금) | l2-eval.md | 최민석·윤하은 | 4/30~5/14 | 2 |
-| 2.3.2 | 기술 질의응답·데모 평가 | 평가 기록 | - | 5/17~6/18 | 4 |
-| 2.3.3 | PoC A단계(5/21) 결과로 상호운용성 반영 | - | 한도현 | 5/24~5/28 | 1 |
-| 2.3.4 | 기술 평가안 | 평가안 | - | 7/12 | 1 |
-| 2.5.1 | ESipa 엔드포인트 구성·접속(HTTPS 6.1 또는 MQTT B.2), 이중화 확인 | 접속 체크리스트 | 이재원, L2 | 8/2~8/13 | 2 |
-| 2.5.2 | L2가 구현한 1.1 API 연동(계약 테스트) | 연동 결과 | L2 | 8/16~9/10 | 3 |
-| 2.6.1 | 출고 eIM 구성 명세(eimId·FQDN·키·바인딩, OEM eIM 동시 등록) | eol-eim-config.md | 한도현(리드) | 8/16~9/27 | 2 |
-| 6.2.1 | ES2+ AC 어댑터 연동(시험 SM-DP+, 통신사 모의 서버) | 연동 결과 | 5.3(9/30) 전이라 시험 계정 | 8/16~9/27 | 3 |
-| 6.3.1 | eIM 경유 ES9+ 다운로드 시험의 OEM 쪽 관측(webhook·SLA) | 시험 결과 | 한도현 | 9/1~10/8 | 2 |
-
-소계 20 PD. 개발 2 PW.
-
-### 1.7 P2 E2E (WBS 10/1~10/29 → 제안 9/15~10/12)
-
-| 번호 | 작업 | 산출물 | 선행·협업 | 기간 | PD |
-|---|---|---|---|---|---|
-| 1.7.1 | 시험 명세 수정(#30 P6 별도 delete, B 장애 재프로비저닝, B→C 탈출구 시험) | p2-e2e-spec.md | 한도현·이재원, 문정호(Vodafone 대역 프로파일) | 9/1~9/10 | 2 |
-| 1.7.2 | 실행(B-sample + P2 후보 빌드) | 결과 | 1.6, 3.6 | 9/15~10/8 | 5 |
-| 1.7.3 | 보고서 | p2-e2e-report.md | - | 10/12 | 1 |
-
-소계 8 PD. 개발 2 PW.
-
-### 1.8 운영 준비 (WBS 11/1~2028-01-31)
-
-| 번호 | 작업 | 산출물 | 선행·협업 | 기간 | PD |
-|---|---|---|---|---|---|
-| 1.8.1 | Runbook(롤백·Fallback·UNKNOWN 처리, eIM 장애) | runbook.md | - | 11/1~11/19 | 2 |
-| 1.8.2 | B 장애 대리점 재프로비저닝 절차(#30) | dealer-reprov.md | 이재원, 문정호 | 11/22~12/3 | 2 |
-| 1.8.3 | 최소 모니터링(대기 운영용: eIM 가용성, listEim 감사, 키 상태), CSMS 편입 | monitoring-min.md | 이재원(3.8) | 12/6~12/17 | 2 |
-
-소계 6 PD. 개발 3 PW.
-
-### 1.9 (신규 제안) 2030 RSP 대비, 2028~2029
-
-WBS에 없다. 실제 교체는 2030-01-01부터이므로(#31) 대량 기능은 이 구간으로 미룬다.
-
-| 번호 | 작업 | 기간 | 비고 |
-|---|---|---|---|
-| 1.9.1 | 대기 운영: 월간 listEim 감사, 키 교체, eIM 가용성 | 2028-01~2029-12 | 대기 기간 과금을 RFP에 반영 |
-| 1.9.2 | 신규 통신사 B 양산 연동(실제 AC API, Vodafone 해지 통보) | 2029 Q1~Q2 | 5.3 계약, Vodafone 해지 통지 기한(윤하은) |
-| 1.9.3 | 대량 기능 개발: 웨이브 자동화, 대시보드, 이중과금 대사 | 2029 Q1~Q2 | 1.3·1.2 명세는 2027년에 완료 |
-| 1.9.4 | 부하 시험(합성 fleet, 하루 상한 검증) | 2029 Q3 | |
-| 1.9.5 | 실차 파일럿 | 2029 H2 | **별도 결재. 문정호: Vodafone 기간 중 위반 소지** |
-| 1.9.6 | Go/No-go → 2030-01 1차 웨이브 | 2029-12 | |
-
-공수 합계(2027년): 1.1·2.2 9.5 + 1.2 10.5 + 1.3 11.5 + 1.4 11.5 + 1.5 9.5 + 1.6 9 + 2.x/6.x 20 + 1.7 8 + 1.8 6 = **95.5 PD**(약 4.5인월). 사내 개발은 **약 27 PW**(추정. 중남미를 재사용하지 않으면 약 31 PW). 중남미 9.x는 별도로 plans/park-seojun.md에 있다.
-
-## 3. 마일스톤
-
-| 마일스톤 | 지시 기한 | 내 목표 | 판정 기준 |
-|---|---|---|---|
-| 1.1 API 명세 v1.0 | 3/12 | 3/9 (초안 2/5) | 엔드포인트·요청/응답·에러코드·OpenAPI. 한도현·이재원 검토 완료 |
-| L2 RFP 기술 부록 | 3/15 | 3/12 | 1.1 첨부, 시험 환경 조항, 대기 과금 양식 |
-| PoC A 서버 스텁 | 4/1 | 4/9 | webhook·새 망 확인 수신 |
-| L2 지명 기술 평가안 | 7/15 | 7/12 | 평가표 점수, PoC 근거 |
-| 정책 엔진·캠페인 설계 인계 | 8/13 | 8/10 | 시험 케이스 포함 |
-| B-sample 연동 | 8/13 착수 → 9/17 | 9/14 | P0~P6 정상 경로와 실패 경로 결과 |
-| **P2 E2E** | **10/15** | **10/12** | 교체·롤백·Fallback→A·확정 후 별도 delete A·해지 통보(모의). WBS 1.7 종료 10/29는 게이트 뒤라서 당겨야 한다 |
-| HSM 운영 절차 | 10/15 | 10/12 | 양산 키 세리머니 완료 |
-| 대기 운영 개시 | 2028-01-31 | 2028-01-28 | Runbook, 최소 모니터링 |
-| 2030 RSP 대비 | 2029-12 | - | 1.9 |
-
-## 4. 1~3월 중남미 전담 제약 반영
-
-- 1~3월 유럽 몫은 1.1(야간 8회), 2.2 부록, #33·#30 회신, L2 RFI 기술 문항(1/4)만 한다. 모두 plans/park-seojun.md 일일계획에 이미 들어 있다. 합계 약 12 PD다.
-- 예외가 하나 있다. 1.2.5 PoC 스텁은 스펙만 1/2에 쓰고(#33 회신), 구축은 3/26 중남미 P2 뒤인 3/29부터 한다. 그래서 PoC A단계(4/1)의 첫 주는 eIM 쪽 시험부터 한다(한도현에게 요청).
-- 1.1은 중남미 COP 북향 API(12/29)와 같은 모양으로 쓴다. 중남미 작업이 그대로 유럽 명세의 바탕이 되므로 1~3월 부하가 줄어든다.
-- 4/1부터 유럽 본작업을 시작한다. 4~7월은 1.2·1.3·1.4·2.3이 겹쳐 주당 약 4 PD가 필요하다. 수용할 수 있는 수준이다.
-
-## 5. 리스크와 비용 절감
-
-### 리스크
-
-| # | 리스크 | 영향 | 대응 |
-|---|---|---|---|
-| E1 | L2 지명(7/15)에서 계약(8/31)까지 사이에 시험 환경이 없다 | 1.6과 1.7이 밀려 P2(10/15)를 놓침 | RFP에 &#x27;지명 후 2주 안 시험 환경&#x27; 조항을 넣는다. OEM 쪽은 1.1 OpenAPI 모의 서버로 6월까지 미리 개발해, 연동은 설정만 바꾸는 수준으로 만든다 |
-| E2 | B 계약(5.3, 9/30)보다 6.2 연동이 먼저다 | 실제 AC API가 없음 | 시험 SM-DP+와 통신사 모의 서버로 진행한다. 실제 연동은 1.9.2(2029)로 옮긴다 |
-| E3 | WBS 1.7(10/29)이 P2(10/15)보다 늦다 | 게이트에 E2E 증거가 없음 | 9/15~10/12로 당긴다. C-sample(3.6, 10/15) 정식 빌드 회귀는 게이트 뒤 보완으로 둔다(#29에 수정안 제출) |
-| E4 | eIM 쪽 락(1.1 필드)을 L2가 지원하지 않는다 | 롤백 권한 소실(다음 패키지가 롤백을 막음) | OEM 쪽 락을 단독으로도 유효하게 만든다. OEM만 교체 명령을 보낼 수 있게 eIM 계정 권한을 제한한다. RFP 필수 항목으로 넣는다 |
-| E5 | 새 망 MQTT 확인이 B 망 APN·방화벽 문제로 안 온다 | 확정 판정 불가, 롤백 오판 | B 계약에 OEM 백엔드 접속 APN 조건을 넣는다(오세린·최민석). eIM 결과만 온 경우는 대기 상태로 둔다 |
-| E6 | 개발 인력 미배정, 1~3월 중남미 우선 | 4월 착수 지연 | 4/1 착수 인력 2명을 3월 중남미 P2 후 이관 조건으로 미리 요청한다(1/5 킥오프 안건) |
-| E7 | eCall 게이팅 기준(60분)이 규제·형식승인과 맞는지 미확인 | 재설계 | 1.4.2를 문정호 검토 후 확정한다. 이 기준은 WBS 1.4 가정이며 규제 원문으로 확인하지 않았다 |
-| E8 | 안정화 기간(delete A 지연)이 길면 Vodafone 이중과금 | 비용 | 기본 7일로 두고 설정값으로 만든다. 윤하은과 유예 요금을 확인한다 |
-
-### 비용 절감 제안
-
-1. **2027년에는 P2·EOL에 필요한 것만 만들고, 대량 기능은 2029년에 만든다.** 실제 RSP는 2030-01부터다. 명세는 2027년에 끝내 RFP와 시험에 쓰고, 웨이브 자동화·대시보드·이중과금 대사·실제 통신사 연동 개발은 1.9로 미룬다. 2027년 개발 약 8 PW를 2년 뒤로 미루고, 쓰지 않는 기능의 운영비 2년치를 없앤다.
-2. **중남미 SGP.02 서버와 북향 API·캠페인·상태 머신을 공유한다.** 남향 어댑터(SM-SR ES4 / eIM)만 따로 만든다. 약 4 PW를 아끼고 중남미의 SGP.32 전환 비용도 줄어든다.
-3. **L2 eIM 가격에 2028~2029 대기 요금을 넣는다.** 교체가 없는 2년 동안 차량당 월정액이 아니라 낮은 기본료 + 건당 요금으로 한다. RFP 가격 양식에 넣도록 윤하은에게 제안한다. 금액이 정해지면 결재로 올린다.
-4. **깨우기와 새 망 확인은 기존 커넥티드 MQTT를 쓴다.** 통신사별 SMS 깨우기를 쓰지 않으므로 SMS 비용과 통신사 의존이 없다(트리거 방식은 표준 밖, v1.3 2.10.1).
-5. **유료 시뮬레이터를 사지 않는다.** 1.1 OpenAPI로 모의 서버를 자동 생성한다. 시험 SM-DP+는 PoC 계약 안에서 L1 업체와 신규 통신사 후보의 것을 쓴다. 회귀 시험은 야간 CI로 돌린다.
-6. **HSM은 사내 기존 PKI HSM의 파티션을 우선 검토한다.** 신규 장비 구매는 마지막 대안으로 둔다. 1.5.1에서 비교한 뒤 결재로 올린다.
-
-## 6. 검토 요청
-
-- 한도현(스펙): §1 매핑의 v1.3 조항, 1.4.1 락 조건, delete 별도 명령 근거, 1.1.3 결과 코드 매핑. 1/8까지 요청한다.
-- 이재원(차량 IF): MQTT 깨우기·새 망 확인 토픽과 페이로드, eCall·주행 상태 보고 필드, 1.7 일정 당김. 1/8까지 요청한다.
-- 문정호(법규): 1.4.2 eCall 게이팅, 1.4.5 delete·해지 시점, AC·EID 데이터 범위, 1.9.5 파일럿. 1/15까지 요청한다.
+## 결재 필요
+1. 설계 채택(H3 주 + H1 carrier-config 푸시 + H5 eIM 정책, H2 보조, H4 비권장)
+2. 1/7 Cubic 질의서에 숏코드·SMSC·로밍 MO SMS 3문항 추가(#12 범위 변경)
+3. 통신사 조건 문구(CL-P7/A9.8/B-SMS)를 Vodafone 부속서·L1 RFP·DT RFI 초안에 반영(대외 발송은 별도 결재)
 </pre>
