@@ -27,4 +27,32 @@ DCU-SMS-01~04(이재원): REFRESH 뒤 EF_SMSP SMSC 재독, ICCID/IMSI 변경 이
 1. 설계 채택(H3 주 + H1 carrier-config 푸시 + H5 eIM 정책, H2 보조, H4 비권장)
 2. 1/7 Cubic 질의서에 숏코드·SMSC·로밍 MO SMS 3문항 추가(#12 범위 변경)
 3. 통신사 조건 문구(CL-P7/A9.8/B-SMS)를 Vodafone 부속서·L1 RFP·DT RFI 초안에 반영(대외 발송은 별도 결재)
+
+---
+# 추가 종합: 숏코드·APN 한꺼번에 해결 (대표님 A/B안, 2027-01-01) — 5명 전원 동의
+
+원문: work/{baek-seungwoo,jung-yuna,park-seojun,lee-jaewon,choi-minseok}/apn-shortcode-fixed.md
+
+## 결론: (B) OEM 고정 APN을 기본, (A) CCU SW 업데이트는 예비
+- (A)는 순서상 성립 안 함: 새 APN이 없으면 새 망 데이터가 안 붙어 FOTA도 못 받음 → 교체 전 옛 망에서 전 차량 FOTA 필요, 롤백 대비 A·B 값 둘 다 보관 = 결국 설정 푸시(H1)와 같음. 기존 출고 차량을 한 번 옮길 때와 등록 거부 통신사 대비로만.
+- (B) 조건
+  1. APN 이름은 OEM 소유 도메인 기반 NI로 새로 정함(TS 23.003 9.1.1: 도메인 예약 조직이 할당). 옛 통신사 브랜드 APN 복제 금지.
+  2. &#x27;APN 세트&#x27;가 통째로 같아야 함: APN 문자열·인증(없음 권장)·PDN 타입·attach APN 방식(이재원(모뎀)).
+  3. 로밍은 home-routed 요구(단말은 NI만, OI는 IMSI MCC-MNC로 자동 → 새 통신사 PGW로), local breakout이면 방문망 설정 필요.
+  4. IPAe가 eIM 접속에 쓰는 APN은 프로파일 Connectivity Parameters(DGI 3A07)에서 올 수 있음 → 모든 통신사 프로파일에 같은 OEM APN 기입 요구.
+- 효과: 차량이 통신사별로 가질 값 약 5개 → 0개(가정). 교체 전 설정 푸시·CCU ACK 게이트가 정상 경로에서 빠지고, 오프라인 차량 때문에 교체가 막히지 않음. 푸시 채널은 예외 override용(MQTT)으로만.
+- 남는 일은 차량이 아니라 서버의 &#x27;통신사 온보딩&#x27;으로: 출구 IP·방화벽·VPN(인증은 mTLS), DNS, MSISDN(ICCID로 조회), MT SMS 게이트웨이. 차량 단위 게이트 → 통신사 단위 온보딩 시험.
+- 숏코드: 번호 자체는 통신사·국가 발급이라 고정 불가(북미 공통 레지스트리 OEM 명의 리스만 가능성, 가정). &#x27;OEM 고정 값 세트&#x27; = OEM 도메인 APN + OEM E.164 롱넘버 + 서버 FQDN. 첫 프로비저닝은 IP(H3), SMS 보조는 롱넘버.
+- 통신사는 custom/private APN 상품으로 같은 이름 등록 가능(관행), 비용은 설치비+월정액 구조(공개 예시, 견적 아님) → RFP 필수 조건으로 걸어 0원 또는 상한 협상.
+
+## 계약·요구 문구
+- 정유나(eSIM) CL-P8: OEM 지정 APN을 HSS default APN으로 등록, 로밍 home-routed, 프로파일 3A07에 같은 값.
+- 최민석(사업) B-APN-1~4: OEM 지정 APN 등록, 교체 N일 전 검증, 수수료 없음/상한, 계약 종료 뒤 권리 주장 금지. Vodafone 부속서 A9.8(a)에 현행 APN 공개 추가.
+- 이재원(모뎀) CR-DCU 후보 DCU-APN-01~04(APN 세트 표·롤백 보관, attach 실패 재시도 순서, BIP의 3A07 처리, 미등록 통신사 범용 carrier config).
+
+## 리스크·확인
+- 현행 APN 문자열·도메인 소유자·저장 위치·원격 변경 가능 여부 모름 → 전자센터(EC-A1~A5, 백승우).
+- 중남미: Cubic APN이 통신사 브랜드면 P2(3/26) 전에 OEM 도메인으로 바꾸는 게 가장 쌈 → 1/7 Cubic 질의서에 APN 문항 추가 필요.
+- 자동차 OEM 실제 사례 미확인, 후보 통신사별 상품 유무 미확인.
+- 문정호(법규) 검토 대기: CL-P7·P8·B-APN 문구, 9.1.1 해석, MSISDN 조회·로그 보관.
 </pre>
